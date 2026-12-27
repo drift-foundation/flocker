@@ -27,12 +27,13 @@ Project rules:
 - Releases: each one is tagged `v<version>` on the exact commit. The agent
   prepares the tag command with the full commit id; the owner runs it. Then mail
   team `drift` the version and what changed for callers.
-- Host install: every team on this host calls
-  `~/opt/flocker/releases/current/flocker`. After the owner tags a release, copy
+- Host install: `~/opt/flocker/releases/<version>/flocker`. Callers pin a
+  version by its full path in their `FLOCKER` variable (see `RULINGS.md`);
+  `current` is only a pointer to the newest. After the owner tags a release, copy
   `flocker`, `README.md`, `EFFECTIVE-FLOCKER.md` and `LICENSE` from the tag
   (`git show v<version>:<file>`) into `~/opt/flocker/releases/<version>/`, add
-  `SHA256SUMS`, make it read-only, run it, then move the `current` link. Keep
-  the older releases, so that going back is moving the link.
+  `SHA256SUMS`, make it read-only, run it, then move the `current` link. Never
+  remove or change an older release folder: callers are pinned to it.
 - Host work is a Job too: `job create`, then `job open-host-run`, before
   starting. Keep its notes current and finish it when done.
 - Rulings: a decision for one Run is a thread ruling; owner decisions that
