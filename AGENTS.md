@@ -44,6 +44,7 @@ From the repository root:
 mkdir -p work/scratch
 TMPDIR=$PWD/work/scratch taskset -c 0-3 bash flocker_test.sh       # while iterating
 TMPDIR=$PWD/work/scratch taskset -c 0-3 bash default_dir_test.sh   # also before handoff
+TMPDIR=$PWD/work/scratch taskset -c 0-3 bash flocker_cgroup_test.sh   # --scope, --pressure-gate
 ```
 
 - Tests take real slots. Use a private `FLOCKER_DIR`, as `flocker_test.sh` does,

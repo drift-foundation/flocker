@@ -5,6 +5,9 @@ named key can run concurrently on a single host. It is generic: no
 coupling to any specific consumer. Install one copy per host (for example
 `/usr/local/bin/flocker`) so that every caller agrees on the pool layout.
 
+How to use it well (choosing keys and N, deadlocks, resetting a pool, memory):
+[EFFECTIVE-FLOCKER.md](EFFECTIVE-FLOCKER.md).
+
 License: GPL-3.0-or-later (see `LICENSE`).
 
 ## When to reach for it
@@ -50,6 +53,14 @@ flocker --version
   callers passing a different N get a warning on stderr and use the
   size the first caller established. Persistent across processes
   because the size is recorded in a sentinel file inside the pool dir.
+- `--heartbeat SECS` — print a status line to stdout every SECS seconds
+  while `COMMAND` runs, for a watchdog that looks for output. Off by
+  default; do not use it on a job whose stdout is data.
+- `--scope[=require|try]` — run `COMMAND` in its own systemd scope, and
+  report an out-of-memory kill. Off by default. See
+  "Memory: scopes and the pressure gate".
+- `--pressure-gate[=PCT]` — start no new job while the host is short of
+  memory. Off by default; PCT is 10 when not given. Same section.
 - `--help`, `--version` — informational; do not acquire a slot.
 
 ## Semantics
@@ -71,9 +82,92 @@ flocker --version
   skipped by abnormal termination.
 - **Exit code preserved.** Because the wrapper `exec`s, `COMMAND`'s
   exit status is the wrapper's exit status. No wrapping, no rewriting.
+  (With `--heartbeat` or `--scope` flocker stays as the parent and returns
+  `COMMAND`'s code; a death by signal N is returned as 128+N, as a shell
+  reports it.)
 - **stdin/stdout/stderr transparent.** The wrapper does not interpose
   on streams; `COMMAND` inherits them directly from the wrapper's
   caller.
+
+## Memory: scopes and the pressure gate
+
+Memory is hard to budget in advance, so flocker sets no memory limits. Two
+independent options, both off by default, help when the host is really in
+trouble. A caller that names neither behaves exactly as in 0.3.0, also on a
+key where others use them.
+
+The first caller to name one of them for a key fixes its value for that key,
+as with `-j`; a later caller naming a different value gets a warning and
+runs with the fixed one. To change it, remove `.scope` or `.pressure-gate`
+from the key's pool directory; unlike `.size`, that is safe at any time.
+
+### `--scope`: one job, one cgroup
+
+```bash
+flocker -k build-jobs -j 8 --scope -- make my-app
+```
+
+`COMMAND` runs in its own transient scope (`systemd-run --user --scope`)
+under the slice `flocker-<key>.slice`, with no memory limit.
+
+- `systemd-cgtop` shows memory and CPU per key and per job. (A `-` in a key
+  appears as `\x2d`: systemd uses `-` to separate slice levels.)
+- `systemd-oomd` can kill that one job, not the whole login session.
+- If a job fails after an out-of-memory kill, one line on stderr says so.
+  The exit code is unchanged, normally 137:
+
+  ```text
+  flocker: key 'build-jobs': job killed by systemd-oomd: memory pressure for /user.slice being 78.32% > 50.00% for > 20s with reclaim activity
+  flocker: key 'build-jobs': job killed by the kernel OOM killer: out of memory
+  flocker: key 'build-jobs': a process of the job was killed by the kernel OOM killer: out of memory
+  ```
+
+  A job that exits 0 is not checked. The oomd reason comes from the system
+  journal, so a user who may not read that (on Debian and Ubuntu, one outside
+  the groups `adm` and `systemd-journal`) gets the line without it.
+- When the kernel kills one process of a job, the rest of the job goes on,
+  as it does without `--scope`.
+- stdin, stdout, stderr and arguments are passed through unchanged. SIGTERM,
+  SIGINT and SIGHUP sent to flocker are passed on to `COMMAND`.
+- **SIGKILL sent to flocker alone does not stop the job.** It runs on and
+  keeps its slot until it ends. Kill the process group, or send SIGTERM.
+- It adds a few milliseconds per job, and up to about a second after a
+  failed one, to look for a kill in the journal.
+
+It needs cgroup v2, a running systemd user manager and systemd 254 or newer.
+Where a scope cannot be made (a container, CI, a cron job without a user
+session), `--scope` refuses with one line and exit code 2, before it takes a
+slot. `--scope=try` warns and runs the job without a scope.
+
+**What the host must provide.** flocker never configures systemd-oomd. For
+it to act, the service must run and a slice above the jobs must allow kills:
+`ManagedOOMMemoryPressure=kill` on `user.slice` or `user@.service`, or
+`ManagedOOMSwap=kill` on `-.slice`. Limits are in `oomd.conf` and
+`ManagedOOMMemoryPressureLimit=`. `oomctl` prints what is in force. oomd
+picks its victim among all cgroups under that slice, so protect what must
+survive with `ManagedOOMPreference=avoid` on its unit.
+
+### `--pressure-gate`: wait while memory is short
+
+```bash
+flocker -k build-jobs -j 8 --pressure-gate -- make my-app
+```
+
+Before it takes a slot, flocker reads `/proc/pressure/memory`. While
+`some avg10` is at or above PCT, it waits, checks again every 1 to 2
+seconds, and says so once on stderr. Running jobs are never touched, and a
+waiting job holds no slot.
+
+`some avg10` is the share of the last 10 seconds in which at least one task
+was stalled on memory; reading swapped-out memory back counts. A healthy
+host shows 0. The default of 10 is far below the point where systemd-oomd
+acts (typically 50 to 60 percent for 20 seconds or more), so flocker stops
+adding work well before anything is killed.
+
+It does not need systemd. Without pressure information (an old kernel, or
+one booted with `psi=0`), it warns once and starts the job. There is no
+time limit on the wait; use `timeout(1)`. The average takes a few seconds to
+react, so jobs started together in a calm moment all start.
 
 ## Pool state on disk
 
@@ -90,6 +184,8 @@ $FLOCKER_DIR/
 ├── <key>.init.lock     # provisioning serialization (per key)
 └── <key>/              # pool directory
     ├── .size           # persisted N (the first writer's pool size)
+    ├── .scope          # only if a caller named --scope: its value
+    ├── .pressure-gate  # only if a caller named --pressure-gate: its value
     ├── 1               # token files (one per slot)
     ├── 2
     └── ...
@@ -206,7 +302,8 @@ is two.
 - GNU coreutils `sleep` (for fractional-second arguments).
 
 All three are present on stock Linux distributions; nothing has to be
-installed on top.
+installed on top. Only `--scope` needs systemd (254 or newer), and only
+`--pressure-gate` reads `/proc/pressure/memory`.
 
 ## Exit codes
 
@@ -214,7 +311,8 @@ installed on top.
   acquisition.
 - `2` — usage error (missing or invalid `--key` / `-j`, bad option,
   no `COMMAND`), or a corrupt completed pool (invalid `.size`, or a
-  token missing / not a regular file — see "Corrupt completed pool").
+  token missing / not a regular file — see "Corrupt completed pool"), or
+  `--scope` where no systemd scope can be made.
 
 ## License
 
@@ -227,4 +325,5 @@ by flocker's.
 ```text
 bash flocker_test.sh        # acceptance tests (private FLOCKER_DIR)
 bash default_dir_test.sh    # default pool directory is host-wide
+bash flocker_cgroup_test.sh # --scope and --pressure-gate; skips what needs systemd where there is none
 ```

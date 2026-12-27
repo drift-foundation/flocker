@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-FLOCKER_VERSION="0.3.0"
+FLOCKER_VERSION="0.4.0"
 
 usage() {
 	cat <<'EOF'
@@ -30,8 +30,23 @@ Options:
                     keeps a stdout-inactivity watchdog satisfied. When the
                     flag is ABSENT, flocker behaves byte-identically to
                     before (no extra output, exec fast path).
+  --scope[=MODE]    Opt-in. Run COMMAND in its own systemd scope (cgroup v2)
+                    under a slice named after KEY, with no memory limit, so
+                    that systemd-oomd can kill this one job instead of the
+                    whole session. When a job fails after an out-of-memory
+                    kill, one line on stderr says so. MODE is "require" (the
+                    default: exit 2 when a scope cannot be made) or "try"
+                    (warn and run without one).
+  --pressure-gate[=PCT]
+                    Opt-in. Take no slot while tasks on this host spent PCT
+                    percent or more of the last 10 seconds stalled on memory
+                    (1-100, default 10). Running jobs are never touched.
   --help            Show this help.
   --version         Show version, copyright, license.
+
+  The first caller to name --scope or --pressure-gate for a KEY fixes its
+  value; a later different value gets a warning and the fixed one is used.
+  A caller that names neither is not affected by them.
 
 Examples:
   flocker -k build-jobs -j 8 -- cc -c foo.c -o foo.o
@@ -80,9 +95,14 @@ die() {
 	exit 2
 }
 
+valid_scope() { [[ "$1" == "require" || "$1" == "try" ]]; }
+valid_gate()  { [[ "$1" =~ ^([1-9][0-9]?|100)$ ]]; }
+
 key=""
 slots=""
 heartbeat=""
+scope=""            # "", "require" or "try"
+gate=""             # "", or a percentage
 while (( $# > 0 )); do
 	case "$1" in
 		--help)    usage; exit 0 ;;
@@ -102,6 +122,18 @@ while (( $# > 0 )); do
 			heartbeat="$2"; shift 2 ;;
 		--heartbeat=*)
 			heartbeat="${1#--heartbeat=}"; shift ;;
+		--scope)
+			scope="require"; shift ;;
+		--scope=*)
+			scope="${1#--scope=}"
+			valid_scope "${scope}" || die "--scope must be 'require' or 'try' (got: ${scope})"
+			shift ;;
+		--pressure-gate)
+			gate="10"; shift ;;
+		--pressure-gate=*)
+			gate="${1#--pressure-gate=}"
+			valid_gate "${gate}" || die "--pressure-gate must be a whole percentage from 1 to 100 (got: ${gate})"
+			shift ;;
 		--)
 			shift; break ;;
 		-*)
@@ -184,12 +216,170 @@ for (( i=1; i<=persisted_slots; i++ )); do
 	fi
 done
 
+# ── Opt-in per-key settings (--scope, --pressure-gate) ──
+#
+# Same rule as -j: the first caller to name a setting fixes it for the key.
+# Each is a dotfile beside .size, which older flockers ignore. Called only
+# for an option this caller named, with the init lock held, so a caller that
+# names none neither reads nor writes them. Sets REPLY to the fixed value.
+fix_setting() {
+	local option="$1" valid="$2" requested="$3"
+	local file="${slot_dir}/.${option}"
+	if [[ ! -e "${file}" ]]; then
+		printf '%s\n' "${requested}" > "${file}.new"
+		mv -f "${file}.new" "${file}"
+	fi
+	REPLY=$(< "${file}")
+	"${valid}" "${REPLY}" || die "invalid setting in ${file}: '${REPLY}' (remove that file to let the next caller set it)"
+	if [[ "${REPLY}" != "${requested}" ]]; then
+		echo "flocker: warning: key '${key}' has --${option}=${REPLY} (requested ${requested})" >&2
+	fi
+}
+
+if [[ -n "${scope}" ]]; then
+	fix_setting scope valid_scope "${scope}"; scope="${REPLY}"
+fi
+if [[ -n "${gate}" ]]; then
+	fix_setting pressure-gate valid_gate "${gate}"; gate="${REPLY}"
+fi
+
 flock -u "${lock_fd}"
 exec {lock_fd}<&-
 
 if [[ "${persisted_slots}" != "${slots}" ]]; then
 	echo "flocker: warning: key '${key}' pool sized at ${persisted_slots} (requested ${slots})" >&2
 fi
+
+# ── Per-job systemd scope (--scope) ──
+#
+# '-' separates levels in a slice name, so it is escaped the way
+# systemd-escape does it; every other character a key may hold is legal.
+# OOMPolicy=continue keeps today's behavior when the kernel kills one process
+# of a job: the default for scopes would stop the rest of the job too.
+scope_unit="flocker-$$-${RANDOM}${RANDOM}.scope"
+scope_run=(systemd-run --user --scope --quiet --expand-environment=no
+	--property=OOMPolicy=continue)
+
+if [[ -n "${scope}" ]]; then
+	# Make a throwaway scope first: it proves the user manager, cgroup v2 and
+	# every option used, before a slot is taken.
+	why=""
+	if [[ ! -e /sys/fs/cgroup/cgroup.controllers ]]; then
+		why="cgroup v2 is not mounted at /sys/fs/cgroup"
+	elif ! type -P systemd-run >/dev/null; then
+		why="systemd-run is not installed"
+	else
+		scope_run+=("--slice=flocker-${key//-/\\x2d}.slice")
+		why=$("${scope_run[@]}" -- true 2>&1 </dev/null) && why="" \
+			|| why="systemd-run failed: ${why%%$'\n'*}"
+	fi
+	if [[ -n "${why}" && "${scope}" == "require" ]]; then
+		die "--scope: cannot run a job in a systemd scope: ${why} (--scope=try runs it without one)"
+	elif [[ -n "${why}" ]]; then
+		echo "flocker: warning: --scope=try: running without a systemd scope: ${why}" >&2
+		scope=""
+	fi
+fi
+
+# Start COMMAND in its scope in the background and set `child`. bash gives a
+# background job /dev/null as stdin and makes it ignore SIGINT and SIGQUIT;
+# both are undone, so COMMAND sees what it would see without flocker. The
+# inner bash makes a missing command exit 127 as usual (systemd-run says 1).
+# The locked slot fd is inherited all the way into COMMAND.
+start_scoped() {
+	(
+		trap - INT QUIT TERM HUP
+		exec "${scope_run[@]}" --unit="${scope_unit}" \
+			--description="flocker key=${key} cmd=$1" \
+			-- bash -c 'exec "$@"' flocker "$@"
+	) <&0 &
+	child=$!
+}
+
+# After a failed scoped job, say on stderr if it lost a process to an
+# out-of-memory kill. systemd records that only in the journal; a user who
+# cannot read the system journal gets the line without oomd's reason.
+report_oom_kill() {
+	local rc="$1" log reason i
+	# The scope ends, and its last messages are written, just after COMMAND.
+	for i in 1 2 3 4 5; do
+		systemctl --user --quiet is-active "${scope_unit}" 2>/dev/null || break
+		sleep 0.1
+	done
+	for i in 1 2 3 4 5; do
+		log=$(journalctl --user --unit="${scope_unit}" --output=cat --quiet --no-pager 2>/dev/null) || log=""
+		case "${log}" in
+			*"systemd-oomd killed "*)
+				reason=$(journalctl --unit=systemd-oomd.service --since="@${scope_started}" \
+					--output=cat --quiet --no-pager 2>/dev/null \
+					| grep -F "/${scope_unit} due to " | tail -n 1) || reason=""
+				reason="${reason#* due to }"
+				echo "flocker: key '${key}': job killed by systemd-oomd${reason:+: ${reason}}" >&2
+				return ;;
+			*"killed by the OOM killer"*)
+				if (( rc == 137 )); then
+					echo "flocker: key '${key}': job killed by the kernel OOM killer: out of memory" >&2
+				else
+					echo "flocker: key '${key}': a process of the job was killed by the kernel OOM killer: out of memory" >&2
+				fi
+				return ;;
+		esac
+		# Killed by a signal: allow for the journal lagging. Else look once more.
+		(( rc > 128 || i < 2 )) || return 0
+		sleep 0.1
+	done
+}
+
+# Ctrl-C reaches the whole foreground process group, COMMAND included; pass
+# SIGINT on only when it was sent to flocker alone, so COMMAND gets it once.
+forward_int() {
+	local pgrp tpgid
+	read -r _ _ _ _ pgrp _ _ tpgid _ < "/proc/$$/stat"
+	[[ "${pgrp}" == "${tpgid}" ]] || kill -INT "${child}" 2>/dev/null || true
+}
+
+# Run COMMAND in its scope, without --heartbeat. flocker stays as its parent
+# to report an out-of-memory kill, passes signals on, and returns its code.
+run_scoped() {
+	local rc again=0 signalled
+	start_scoped "$@"
+	trap 'signalled=1; kill -TERM "${child}" 2>/dev/null || true' TERM
+	trap 'signalled=1; kill -HUP  "${child}" 2>/dev/null || true' HUP
+	trap 'signalled=1; forward_int' INT
+	while true; do
+		signalled=0; again=0
+		wait "${child}" 2>/dev/null || again=$?
+		# 127 on a repeated wait: the previous one already had the real code.
+		[[ "${again}" == 127 && -n "${rc:-}" ]] || rc="${again}"
+		# A trapped signal ends `wait` early; COMMAND may still be running.
+		(( signalled && again > 128 )) || break
+	done
+	return "${rc}"
+}
+
+# ── Hold back new jobs under memory pressure (--pressure-gate) ──
+#
+# Reads the kernel's pressure stall information: "some avg10" is the share of
+# the last 10 seconds in which at least one task waited for memory, swapping
+# in included. FLOCKER_PSI_FILE exists for the tests.
+psi_file="${FLOCKER_PSI_FILE:-/proc/pressure/memory}"
+gate_said=""
+
+# True while no new job may start.
+under_pressure() {
+	local avg10
+	if ! read -r _ avg10 _ 2>/dev/null < "${psi_file}" || [[ ! "${avg10}" =~ ^avg10=[0-9]+\.[0-9]+$ ]]; then
+		echo "flocker: warning: --pressure-gate: no memory pressure information in ${psi_file}; not waiting" >&2
+		gate=""
+		return 1
+	fi
+	avg10="${avg10#avg10=}"
+	(( 10#${avg10%.*} >= gate )) || return 1
+	if [[ -z "${gate_said}" ]]; then
+		echo "flocker: key '${key}': waiting to start: memory pressure ${avg10}% (limit ${gate}%)" >&2
+		gate_said=1
+	fi
+}
 
 # ── Run COMMAND under the heartbeat, holding the slot fd ──
 #
@@ -205,8 +395,13 @@ run_with_heartbeat() {
 	local held_idx="$1"; shift
 	local started_at; started_at=$(date +%s)
 
-	"$@" &
-	local child=$!
+	local child
+	if [[ -n "${scope}" ]]; then
+		start_scoped "$@"
+	else
+		"$@" &
+		child=$!
+	fi
 
 	# Forward termination to the child; the EXIT trap is not enough
 	# because we block in `wait`.  On signal, pass it on and let the
@@ -265,15 +460,36 @@ run_with_heartbeat() {
 # locked fd open in THIS process and runs COMMAND as a child via
 # run_with_heartbeat.  The slot is released when flocker exits (the fd
 # closes), which happens right after COMMAND is reaped.
+#
+# With --scope, flocker also stays alive, as the parent of the scoped job, to
+# report an out-of-memory kill. If flocker itself is killed with SIGKILL, the
+# job runs on and keeps the slot through its inherited fd.
 
 start_offset=$(( RANDOM % persisted_slots ))
 
 while true; do
+	if [[ -n "${gate}" ]] && under_pressure; then
+		# The kernel updates the average every 2 s; spread the waiters out.
+		sleep "1.$(( RANDOM % 10 ))"
+		continue
+	fi
 	for (( off=0; off < persisted_slots; off++ )); do
 		idx=$(( ((start_offset + off) % persisted_slots) + 1 ))
 		token="${slot_dir}/${idx}"
 		exec {fd}<"${token}"
 		if flock -n "${fd}"; then
+			if [[ -n "${scope}" ]]; then
+				printf -v scope_started '%(%s)T' -1
+				rc=0
+				if [[ -n "${heartbeat}" ]]; then
+					run_with_heartbeat "${idx}" "$@" || rc=$?
+				else
+					run_scoped "$@" || rc=$?
+				fi
+				exec {fd}<&-
+				(( rc == 0 )) || report_oom_kill "${rc}"
+				exit "${rc}"
+			fi
 			if [[ -z "${heartbeat}" ]]; then
 				exec "$@"
 			fi
