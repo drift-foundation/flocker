@@ -41,7 +41,8 @@ Project rules:
 - Mail and changes: the copilot keeps the
   `status --for-us --until-change` wait running, answers mail on the Job it
   arrived on, and waits again. Re-arm it after every wake, expiry and session
-  restart. Finish a mail Job once nothing is owed.
+  restart, then run plain `status --for-us` once: the wait does not report mail
+  that arrived before it started. Finish a mail Job once nothing is owed.
 
 ## Tests
 
